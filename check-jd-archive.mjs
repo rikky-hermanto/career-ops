@@ -17,6 +17,10 @@
  *       modes/pdf.md) with substantive content, not an empty placeholder, or
  *   (b) a corresponding jds/ capture exists for it.
  *
+ * A gambit report (`**Mode:** gambit`, modes/gambit.md) is out of scope: it has
+ * no posting (`**URL:** N/A (no posting)`), and the synthetic role it evaluates
+ * is written in the report itself, so there is nothing to archive.
+ *
  * (b) reuses jd-capture.mjs's findCaptureForReport — the same report-number
  * lookup outcome.mjs already relies on — rather than inventing a new slug
  * matcher. That function only resolves captures written with a numeric
@@ -77,7 +81,7 @@ import { readFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, writeFil
 import { join, dirname, basename, relative, isAbsolute } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
-import { flagValue } from './lib/cli-flags.mjs';
+import { flagValue, validateFlags } from './lib/cli-flags.mjs';
 import { findCaptureForReport } from './jd-capture.mjs';
 import { getCareerOpsRoot } from './path-resolver.mjs';
 import { resolveColumns, parseTrackerRow, extractTrackerReportNumbers } from './tracker-parse.mjs';
@@ -105,7 +109,7 @@ const RETROACTIVE_TERMINAL_LABELS = new Set(['Rejected', 'Discarded', 'SKIP', 'H
 // is treated as an unfilled placeholder, not an archive — a bare heading
 // with nothing under it (or a one-line "(see URL above)" stub) should not
 // pass as verbatim JD text.
-const MIN_ARCHIVE_CHARS = 40;
+export const MIN_ARCHIVE_CHARS = 40;
 
 const USAGE = `Usage:
   node check-jd-archive.mjs                      # full JSON findings to stdout
@@ -117,14 +121,8 @@ const USAGE = `Usage:
   node check-jd-archive.mjs --self-test           # run the in-memory test suite
   node check-jd-archive.mjs --help                # print this usage block and exit`;
 
-// --- CLI args ---
-const args = process.argv.slice(2);
-const summaryMode = args.includes('--summary');
-const selfTestMode = args.includes('--self-test');
-const reportsDirArg = flagValue(args, '--reports-dir') ?? null;
-const jdsDirArg = flagValue(args, '--jds-dir') ?? null;
-const trackerArg = flagValue(args, '--tracker') ?? null;
-const noTrackerMode = args.includes('--no-tracker');
+const PATH_FLAGS = ['--reports-dir', '--jds-dir', '--tracker'];
+const KNOWN_FLAGS = [...PATH_FLAGS, '--summary', '--no-tracker', '--self-test', '--help', '-h'];
 
 // --- Report filename parsing ---
 // reports/{###}-{company-slug}-{YYYY-MM-DD}.md (AGENTS.md "Save report .md").
@@ -282,6 +280,11 @@ function isPathOnlyPointer(strippedSection) {
 // real archived-but-closed posting would be its own bug (#3829 analysis).
 const NON_CONTENT_MARKERS = [
   {
+    category: 'service-unavailable',
+    reason: 'looks like a service interruption, not a posting',
+    re: /(?:Workday is currently unavailable|We are experiencing a service interruption|your service will be restored as quickly as possible)/i,
+  },
+  {
     category: 'login-wall',
     reason: 'looks like a sign-in/login wall, not a posting',
     re: /(sign in to view this job|join linkedin to see who you know at|please log in to continue|sign in to continue)/i,
@@ -290,6 +293,11 @@ const NON_CONTENT_MARKERS = [
     category: '404-shell',
     reason: 'looks like a 404 / page-not-found shell, not a posting',
     re: /(404\s*(?:error|not found)|page not found|this job posting is no longer available)/i,
+  },
+  {
+    category: 'access-denied',
+    reason: 'looks like an Access Denied bot-block page, not a posting',
+    re: /(you don['’]t have permission to access\b[^\n]*\bon this server|reference\s*#([\w.]+)\s+https?:\/\/errors\.edgesuite\.net\/\2\b)/i,
   },
   {
     category: 'paywall',
@@ -533,6 +541,18 @@ export function mapTrackerCaptureLinks(trackerPath, jdsDir) {
 }
 
 // --- Core check ---
+// A gambit (create-a-role) report has no posting: its header says
+// `**URL:** N/A (no posting)` and the role it evaluates is the synthetic JD the
+// report itself carries in `## G1) The Synthetic Role` (modes/gambit.md). There
+// is no third-party text to archive and nothing that can go stale, so it is out
+// of scope for this check. Only the `**Mode:** gambit` line in the report header
+// counts: the header ends at the first `## ` heading, so a standard report that
+// quotes that line further down (a fenced example, say) is still checked.
+export function isGambitReport(content) {
+  const header = content.split(/^## /m)[0];
+  return /^\*\*Mode:\*\*[ \t]*gambit\b/im.test(header);
+}
+
 // Pure function over an already-resolved reports/jds directory pair, so the
 // self-test runs entirely on its own fixtures. `trackerPath`/`statesPath` are
 // optional — omitting trackerPath (or pointing it at a file that doesn't
@@ -566,6 +586,7 @@ export function checkJdArchive(reportsDir, jdsDir, { trackerPath = null, statesP
     }
 
     if (hasEmbeddedJdArchive(content)) continue;
+    if (isGambitReport(content)) continue; // no posting exists to archive
 
     const meta = parseReportFilename(file);
     let capture = null;
@@ -628,7 +649,9 @@ export const hasMissingArchive = (findings) => findings.some((f) => f.type === '
 // a real counterparty and a real history, so having no record of what the role
 // asked for is a hole in the candidate's own archive — distinct from `SKIP` /
 // `Evaluated`, which were never applied to and are out of scope here.
-const SUBMITTED_LABELS = new Set(['Applied', 'Responded', 'Interview', 'Offer', 'Hired', 'Rejected']);
+// Assessment (#4317) sits between Responded and Interview: the application is
+// out, and the employer has answered with a test.
+const SUBMITTED_LABELS = new Set(['Applied', 'Responded', 'Assessment', 'Interview', 'Offer', 'Hired', 'Rejected']);
 
 /**
  * Applications that were SENT but have no archive of any kind.
@@ -838,6 +861,41 @@ function runSelfTest() {
   check(hasEmbeddedJdArchive(
     '## Job Description (archived verbatim)\n\nThis role owns curriculum design end to end, including SCORM packaging and LMS rollout. See jds/legacy-notes.md for historical context on the prior version of this posting.\n\n## Machine Summary'),
     'hasEmbeddedJdArchive credits substantive JD prose even when it also mentions a jds/*.md path in passing — the section is not JUST the canonical pointer sentence, so it is read as archived text, not a pointer (CodeRabbit, PR #2791 round 4)');
+
+  // --- Gambit reports carry a synthetic JD, there is no posting to archive ---
+  check(isGambitReport('# Gambit: Acme — Widget Engineer\n\n**Date:** 2026-01-15\n**Mode:** gambit (speculative / create-a-role)\n'),
+    'isGambitReport recognizes the gambit header line');
+  check(!isGambitReport('# Evaluation: Acme\n\n**URL:** https://example.com\n'),
+    'isGambitReport is false for a standard evaluation report');
+  check(!isGambitReport('# Evaluation: Acme\n\nThe gambit mode is discussed in the notes.\n'),
+    'isGambitReport needs the **Mode:** header, not the bare word');
+  check(!isGambitReport('# Evaluation: Acme\n\n**URL:** https://example.com\n\n## Notes\n\n```\n**Mode:** gambit\n```\n'),
+    'isGambitReport ignores a **Mode:** gambit line quoted in the report body');
+  {
+    const gDir = mkdtempSync(join(tmpdir(), 'check-jd-archive-gambit-'));
+    try {
+      mkdirSync(join(gDir, 'reports'), { recursive: true });
+      writeFileSync(join(gDir, 'reports', '001-acme-2026-01-15.md'), [
+        '# Gambit: Acme — Widget Engineer',
+        '',
+        '**Mode:** gambit (speculative / create-a-role)',
+        '**URL:** N/A (no posting)',
+        '',
+        '## G1) The Synthetic Role',
+        '> Synthetic role — drafted as a proposal. Acme has not posted this role.',
+      ].join('\n'));
+      writeFileSync(join(gDir, 'reports', '002-globex-2026-01-16.md'),
+        '# Evaluation: Globex — Engineer\n\n**URL:** https://example.com/jobs/globex\n');
+      writeFileSync(join(gDir, 'reports', '003-initech-2026-01-17.md'),
+        '# Evaluation: Initech — Engineer\n\n**URL:** https://example.com/jobs/initech\n\n## Notes\n\n```\n**Mode:** gambit\n```\n');
+      const gResult = checkJdArchive(join(gDir, 'reports'), join(gDir, 'jds'));
+      check(gResult.findings.length === 2
+          && gResult.findings.map((f) => f.file).sort().join() === '002-globex-2026-01-16.md,003-initech-2026-01-17.md',
+        'a gambit report is not flagged for a missing JD archive, a standard report without one still is, even when it quotes the gambit header line in its body');
+    } finally {
+      rmSync(gDir, { recursive: true, force: true });
+    }
+  }
 
   // --- Fetch-failure / non-content markers (#3829) ---
   // A LinkedIn-style login wall clears MIN_ARCHIVE_CHARS comfortably on
@@ -1253,23 +1311,45 @@ function runSelfTest() {
 
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
 if (isMainModule(import.meta.url)) {
-  if (args.includes('--help') || args.includes('-h')) {
-    console.log(USAGE);
-    process.exit(0);
+  const args = process.argv.slice(2);
+  validateFlags(args, KNOWN_FLAGS, USAGE, {
+    valueFlags: PATH_FLAGS,
+    requireOperand: true,
+    usageExitCode: 2,
+  });
+
+  for (const flag of PATH_FLAGS) {
+    if (flagValue(args, flag) === '') {
+      console.error(`check-jd-archive: ${flag} requires a path`);
+      process.exit(2);
+    }
   }
 
-  if (selfTestMode) {
+  if (args.includes('--self-test')) {
     runSelfTest();
+  }
+
+  const reportsDirArg = flagValue(args, '--reports-dir');
+  const jdsDirArg = flagValue(args, '--jds-dir');
+  const trackerArg = args.includes('--no-tracker') ? null : flagValue(args, '--tracker');
+
+  // Missing explicit report or tracker paths would silently skip selected data.
+  // A missing capture directory is allowed because reports may embed their JDs.
+  for (const [flag, value] of [['--reports-dir', reportsDirArg], ['--tracker', trackerArg]]) {
+    if (value && !existsSync(value)) {
+      console.error(`check-jd-archive: ${flag} not found: ${value}`);
+      process.exit(2);
+    }
   }
 
   const reportsDir = reportsDirArg || DEFAULT_REPORTS_DIR;
   const jdsDir = jdsDirArg || DEFAULT_JDS_DIR;
-  const trackerPath = noTrackerMode ? null : (trackerArg || DEFAULT_TRACKER_PATH);
+  const trackerPath = trackerArg === null ? null : (trackerArg ?? DEFAULT_TRACKER_PATH);
 
   const result = checkJdArchive(reportsDir, jdsDir, { trackerPath });
   const unarchivedApplications = findUnarchivedApplications(trackerPath, reportsDir, jdsDir);
 
-  if (summaryMode) {
+  if (args.includes('--summary')) {
     printSummary(result);
     printUnarchivedApplications(unarchivedApplications);
   } else {
@@ -1282,5 +1362,8 @@ if (isMainModule(import.meta.url)) {
     }, null, 2));
   }
 
-  process.exit(hasMissingArchive(result.findings) ? 1 : 0);
+  // process.exitCode, not process.exit(): a write to a pipe can still be
+  // queued here (it is on macOS), and process.exit() drops it, so a result
+  // over the 64 KiB pipe buffer reached an agent's shell cut off mid-JSON.
+  process.exitCode = hasMissingArchive(result.findings) ? 1 : 0;
 }
