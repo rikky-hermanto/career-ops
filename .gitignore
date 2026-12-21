@@ -324,3 +324,6 @@ buildlist-*.yml.progress.json
 cv_projects.md
 # Local scratch (python deps, uv cache, draft skill updates)
 /tmp/
+
+# Personal company research lists (kept local; fork is public)
+docs/company-list/
